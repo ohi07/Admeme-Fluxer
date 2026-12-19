@@ -1,0 +1,11 @@
+services:
+  admeme-fluxer:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    volumes:
+      - admeme-fluxer-data:/app/data
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  admeme-fluxer-data:
