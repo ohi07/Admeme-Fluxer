@@ -33,7 +33,7 @@ class Fluxer:
         self.api = endpoint(endpoints["api_public"], "https") + "/v1"
         self.ws = endpoint(endpoints["gateway"], "wss")
 
-    async def request(self, method, path, **kw):
+    async def request(self, method, path, *, result=False, **kw):
         for attempt in range(3):
             async with self.http.request(
                 method,
@@ -49,7 +49,7 @@ class Fluxer:
                         continue
                 if not 200 <= r.status < 300:
                     raise RuntimeError(f"Fluxer HTTP {r.status}")
-                if method == "GET":
+                if result or method == "GET":
                     return await r.json()
                 return
 

@@ -1,6 +1,20 @@
+import aiohttp
 import asyncio, logging, random, re, time
 from math import isqrt
 from collections import Counter
+from staff import Staff, new_role
+
+BADGES = (
+    "👑 Owner",
+    "⚔️ Administrator",
+    "⚔️ Staff",
+    "⚔️ Trial Staff",
+    "⚔️ Moderator",
+    "Trusted",
+    "Volunteer",
+    "Contributor",
+    "Early Supporter",
+)
 
 TIERS = {
     2: "Beginner",
@@ -27,11 +41,13 @@ class Community:
     def __init__(self, db, api):
         self.db, self.api = db, api
         self.guilds = {}
+        self.staff = Staff(db, api)
         self.lock = asyncio.Lock()
         self.clock = time.monotonic
 
     async def event(self, name, d):
         if name == "READY":
+            self.staff.uid = int(d["user"]["id"])
             logging.info("Connected to Fluxer")
             return
         if name in ("GUILD_CREATE", "GUILD_SYNC"):
@@ -69,7 +85,13 @@ class Community:
         elif name == "VOICE_STATE_UPDATE":
             async with self.lock:
                 await self.settle(g)
+                old = (
+                    state["voice"].get(int(d.get("user_id") or 0), {}).get("channel_id")
+                )
                 self.voice(state, d)
+            await self.staff.event(g, name, d, old)
+        elif name in ("MESSAGE_DELETE", "MESSAGE_DELETE_BULK", "MESSAGE_UPDATE"):
+            await self.staff.event(g, name, d)
         elif name == "MESSAGE_CREATE":
             await self.message(g, state, d)
 
@@ -121,6 +143,8 @@ class Community:
         return (
             r
             and rid not in (g, c["moderator"])
+            and rid not in c["log_protected"]
+            and rid not in c.get("badges", {}).values()
             and not r.get("managed")
             and int(r.get("permissions", -1)) == 0
         )
@@ -169,8 +193,30 @@ class Community:
                 ch, "Warnings require the configured staff channel."
             )
         try:
-            result = await self.command(g, u, c, cmd.lower(), args, owner, mod)
-        except (ValueError, IndexError):
+            if cmd.lower() in ("log", "community"):
+                if not owner:
+                    result = "Guild owner only."
+                elif cmd.lower() == "log":
+                    result = await self.staff.setup(g, state, c, args, u)
+                else:
+                    result = await self.preset(g, state, c, args)
+            else:
+                result = await self.command(g, u, c, cmd.lower(), args, owner, mod)
+            if result == "Saved." or result == "Community tiers linked.":
+                await self.staff.audit(
+                    g, f"Configuration changed by {u} • {cmd.lower()}"
+                )
+        except (RuntimeError, TimeoutError, OSError, aiohttp.ClientError):
+            result = "Request failed. Check permissions and existing roles or channels before retrying."
+        except (ValueError, IndexError) as exc:
+            if (
+                cmd.lower() in ("log", "community")
+                and owner
+                and isinstance(exc, ValueError)
+                and str(exc)
+                and "invalid literal" not in str(exc)
+            ):
+                return await self.api.send(ch, str(exc))
             result = f"Invalid arguments. See {p}help."
         if result:
             await self.api.send(ch, result)
@@ -178,7 +224,7 @@ class Community:
     async def command(self, g, u, c, cmd, args, owner, mod):
         p = c["prefix"]
         if cmd == "help":
-            return f"{p}rank • {p}leaderboard [total/text/voice] [page] • {p}roles • {p}claim • {p}config\nStaff: {p}warn USER reason • {p}warnings USER [page]\nOwner: {p}set prefix|moderator|staff|cooldown|company VALUE • {p}reward LEVEL ROLE"
+            return f"{p}rank • {p}leaderboard [total/text/voice] [page] • {p}roles • {p}claim • {p}config\nStaff: {p}warn USER reason • {p}warnings USER [page]\nOwner: {p}log • {p}community • {p}set prefix|moderator|staff|cooldown|company VALUE • {p}reward LEVEL ROLE"
         if cmd == "config":
             return f"Prefix {p} • cooldown {c['cooldown']}s • voice pair required: {c['company']}"
         if cmd in ("rank", "roles", "claim"):
@@ -225,6 +271,9 @@ class Community:
                     raise ValueError
                 await self.api.request("GET", f"/guilds/{g}/members/{target}")
                 await self.db.warn(g, target, u, " ".join(args[1:])[:300])
+                await self.staff.audit(
+                    g, f"Warning recorded • moderator {u} • member {target}"
+                )
                 return "Warning recorded."
             page = int(args[1]) if len(args) > 1 else 1
             if not 1 <= page <= 100000:
@@ -238,7 +287,13 @@ class Community:
             return
         if not owner:
             return "Guild owner only."
-        key, value = args
+        if cmd == "reward" and len(args) >= 3 and args[1] == "new":
+            key = args[0]
+            if key not in map(str, TIERS):
+                raise ValueError
+            value = str(await new_role(self.api, g, self.guilds[g], " ".join(args[2:])))
+        else:
+            key, value = args
         if cmd == "reward":
             if key not in map(str, TIERS):
                 raise ValueError
@@ -272,3 +327,49 @@ class Community:
                 raise ValueError
             await self.db.update(g, lambda cfg: cfg.update({key: value}))
         return "Saved."
+
+    async def preset(self, g, state, c, args):
+        if args not in ([], ["apply"]):
+            raise ValueError("Preview with community, then use community apply.")
+        selected = {}
+        preview = []
+        for key, name in [(str(n), label) for n, label in TIERS.items()] + [
+            (label, label) for label in BADGES
+        ]:
+            badge = key in BADGES
+            rid = c.get("badges", {}).get(key) if badge else c["rewards"].get(key)
+            if badge and rid not in state["roles"]:
+                rid = None
+            if not rid:
+                matches = [
+                    r
+                    for r, role in state["roles"].items()
+                    if role.get("name", "").casefold() == name.casefold()
+                ]
+                if len(matches) > 1:
+                    raise ValueError(
+                        f"Multiple {name} roles. Rename duplicates or bind an XP role with reward."
+                    )
+                rid = matches[0] if matches else None
+            if rid and not badge and not self.safe(g, rid, c):
+                raise ValueError(
+                    f"Unsafe or missing {name} role. Review your reward mappings."
+                )
+            selected[key] = rid
+            preview.append(f"{name}: " + (f"reuse {rid}" if rid else "create"))
+        if {v for k, v in selected.items() if v and k in BADGES} & {
+            v for k, v in selected.items() if v and k not in BADGES
+        }:
+            raise ValueError("A staff or community badge cannot also be an XP tier.")
+        if not args:
+            return "\n".join(preview) + f"\nConfirm with {c['prefix']}community apply."
+        for key, rid in selected.items():
+            if not rid:
+                rid = await new_role(
+                    self.api, g, state, key if key in BADGES else TIERS[int(key)]
+                )
+            field = "badges" if key in BADGES else "rewards"
+            await self.db.update(
+                g, lambda cfg: cfg.setdefault(field, {}).update({key: rid})
+            )
+        return "Community tiers linked."
